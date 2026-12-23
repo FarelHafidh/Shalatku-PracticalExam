@@ -1,5 +1,6 @@
 package com.example.shalatku
 
+import com.google.gson.JsonSyntaxException
 import com.example.shalatku.data.LocationSource
 import com.example.shalatku.data.PrayerCalculationSettingsRepository
 import com.example.shalatku.data.PrayerLogDao
@@ -10,17 +11,25 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import retrofit2.HttpException
+import retrofit2.Response
+import java.io.IOException
 
 /**
  * @author      masjohncook
@@ -33,11 +42,17 @@ import org.junit.Test
 
 // In-memory fake standing in for Room (no real database, no Android framework needed).
 /** Fake [PrayerLogDao] backed by an in-memory map, keyed by date, for JVM-only tests. */
-private class FakePrayerLogDao : PrayerLogDao {
+private class FakePrayerLogDao(
+    var upsertError: Throwable? = null,
+    var clearError: Throwable? = null,
+    var observeByDateError: Throwable? = null,
+    var observeByDatesError: Throwable? = null
+) : PrayerLogDao {
     private val entriesByDate = MutableStateFlow<Map<String, List<PrayerLogEntry>>>(emptyMap())
 
     /** Inserts or replaces the entry for [entry]'s prayer name on [entry]'s date. */
     override suspend fun upsert(entry: PrayerLogEntry) {
+        upsertError?.let { throw it }
         entriesByDate.update(entry.date) { current ->
             current.filterNot { it.prayerName == entry.prayerName } + entry
         }
@@ -45,14 +60,17 @@ private class FakePrayerLogDao : PrayerLogDao {
 
     /** Emits the list of entries recorded for [date], or empty if none. */
     override fun observeByDate(date: String): Flow<List<PrayerLogEntry>> =
-        entriesByDate.asStateFlow().map { it[date] ?: emptyList() }
+        observeByDateError?.let { err -> flow { throw err } }
+            ?: entriesByDate.asStateFlow().map { it[date] ?: emptyList() }
 
     /** Emits the combined list of entries across every date in [dates]. */
     override fun observeByDates(dates: List<String>): Flow<List<PrayerLogEntry>> =
-        entriesByDate.asStateFlow().map { map -> dates.flatMap { map[it] ?: emptyList() } }
+        observeByDatesError?.let { err -> flow { throw err } }
+            ?: entriesByDate.asStateFlow().map { map -> dates.flatMap { map[it] ?: emptyList() } }
 
     /** Removes every entry recorded for [date]. */
     override suspend fun clearDate(date: String) {
+        clearError?.let { throw it }
         entriesByDate.update(date) { emptyList() }
     }
 
@@ -79,9 +97,13 @@ private class FakeRoundSizeRepository : RoundSizeRepository {
 // No real device/Play Services needed for these tests.
 /** Fake [LocationSource] that always returns a fixed coordinate (Yogyakarta). */
 private class FakeLocationSource(
-    var location: Pair<Double, Double>? = -7.7956 to 110.3695
+    var location: Pair<Double, Double>? = -7.7956 to 110.3695,
+    var locationError: Throwable? = null
 ) : LocationSource {
-    override suspend fun getLastLocation(): Pair<Double, Double>? = location
+    override suspend fun getLastLocation(): Pair<Double, Double>? {
+        locationError?.let { throw it }
+        return location
+    }
 
     override suspend fun getLocationName(lat: Double, lon: Double): String = "Test Location"
 }
@@ -375,5 +397,141 @@ class ShalatkuViewModelTest {
         )
         testDispatcher.scheduler.advanceUntilIdle()
         assertEquals(99, vm2.state.roundSize)
+    }
+
+    // --- Error handling (Exam Task 1) ---
+
+    /** A network failure in loadPrayers sets errorMessage, clears isLoading, and falls back. */
+    @Test
+    fun loadPrayersNetworkFailureSetsErrorAndFallsBack() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource(locationError = IOException("No internet"))
+        )
+        vm.onEvent(ShalatkuEvent.DataLoadRequested)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(vm.state.isLoading)
+        assertNotNull(vm.state.errorMessage)
+        assertEquals(samplePrayers, vm.state.prayers)
+    }
+
+    /** Non-IOException Retrofit failures (HttpException and malformed JSON) are also caught. */
+    @Test
+    fun loadPrayersHttpAndJsonFailuresAreCaughtWithoutCrashing() = runTest {
+        val location = FakeLocationSource(
+            locationError = HttpException(Response.error<String>(503, "Unavailable".toResponseBody(null)))
+        )
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            location
+        )
+        vm.onEvent(ShalatkuEvent.DataLoadRequested)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(vm.state.isLoading)
+        assertTrue(vm.state.errorMessage?.contains("503") == true)
+        assertEquals(samplePrayers, vm.state.prayers)
+
+        location.locationError = JsonSyntaxException("Malformed JSON")
+        vm.onEvent(ShalatkuEvent.DataLoadRequested)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(vm.state.isLoading)
+        assertNotNull(vm.state.errorMessage)
+        assertEquals(samplePrayers, vm.state.prayers)
+    }
+
+    /** A failure in refreshLocation resets isUpdatingLocation, sets errorMessage, and falls back. */
+    @Test
+    fun refreshLocationFailureResetsFlagSetsErrorAndFallsBack() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource(locationError = IOException("GPS timeout"))
+        )
+        vm.onEvent(ShalatkuEvent.RefreshLocationRequested)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(vm.state.isUpdatingLocation)
+        assertNotNull(vm.state.errorMessage)
+        assertEquals(samplePrayers, vm.state.prayers)
+    }
+
+    /** A failure in loadQibla surfaces errorMessage without crashing. */
+    @Test
+    fun loadQiblaFailureSetsErrorWithoutCrashing() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource(locationError = RuntimeException("Qibla API error"))
+        )
+        vm.onEvent(ShalatkuEvent.QiblaLoadRequested)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertNull(vm.state.qiblaDirection)
+        assertEquals("Qibla API error", vm.state.errorMessage)
+    }
+
+    /** A Room write failure in togglePrayer updates errorMessage instead of crashing. */
+    @Test
+    fun togglePrayerDatabaseFailureSetsErrorWithoutCrashing() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(upsertError = RuntimeException("Database write failed")),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource()
+        )
+        vm.onEvent(ShalatkuEvent.PrayerToggled("Subuh"))
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Database write failed", vm.state.errorMessage)
+    }
+
+    /** A Room write failure in clearPrayers updates errorMessage instead of crashing. */
+    @Test
+    fun clearPrayersDatabaseFailureSetsErrorWithoutCrashing() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(clearError = RuntimeException("Database clear failed")),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource()
+        )
+        vm.onEvent(ShalatkuEvent.PrayersCleared)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Database clear failed", vm.state.errorMessage)
+    }
+
+    /** A Room read failure in observeByDate Flow updates errorMessage instead of crashing. */
+    @Test
+    fun observeByDateFlowFailureSetsErrorWithoutCrashing() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(observeByDateError = RuntimeException("Daily read error")),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource()
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Daily read error", vm.state.errorMessage)
+    }
+
+    /** A Room read failure in observeByDates Flow updates errorMessage instead of crashing. */
+    @Test
+    fun observeByDatesFlowFailureSetsErrorWithoutCrashing() = runTest {
+        val vm = ShalatkuViewModel(
+            FakePrayerLogDao(observeByDatesError = RuntimeException("Weekly read error")),
+            FakeRoundSizeRepository(),
+            FakePrayerCalculationSettingsRepository(),
+            FakeLocationSource()
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Weekly read error", vm.state.errorMessage)
     }
 }

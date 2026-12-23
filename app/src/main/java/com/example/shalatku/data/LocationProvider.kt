@@ -8,9 +8,18 @@
  */
 package com.example.shalatku.data
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 // Seam for testability: ShalatkuViewModel depends on this interface, not the concrete
@@ -67,7 +76,56 @@ class LocationProvider(private val context: Context) : LocationSource {
     override suspend fun getLastLocation(): Pair<Double, Double>? {
         // TODO(Exam Task 4): replace this stub with a real fused-location-provider
         // fetch (see the class doc comment above for the APIs you'll need).
-        return FALLBACK_LOCATION
+        val hasPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPermission) return null
+
+        val client = LocationServices.getFusedLocationProviderClient(context)
+        val current = suspendCancellableCoroutine<Pair<Double, Double>?> { cont ->
+            val cancellationTokenSource = CancellationTokenSource()
+            cont.invokeOnCancellation { cancellationTokenSource.cancel() }
+            try {
+                client.getCurrentLocation(
+                    Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+                    cancellationTokenSource.token
+                )
+                    .addOnSuccessListener { loc ->
+                        if (cont.isActive) {
+                            cont.resumeWith(Result.success(loc?.let { it.latitude to it.longitude }))
+                        }
+                    }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                    }
+                    .addOnCanceledListener {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                    }
+            } catch (_: SecurityException) {
+                if (cont.isActive) cont.resumeWith(Result.success(null))
+            }
+        }
+        if (current != null) return current
+
+        return suspendCancellableCoroutine { cont ->
+            try {
+                client.lastLocation
+                    .addOnSuccessListener { loc ->
+                        if (cont.isActive) {
+                            cont.resumeWith(Result.success(loc?.let { it.latitude to it.longitude }))
+                        }
+                    }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                    }
+                    .addOnCanceledListener {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                    }
+            } catch (_: SecurityException) {
+                if (cont.isActive) cont.resumeWith(Result.success(null))
+            }
+        }
     }
 
     /**
@@ -78,7 +136,22 @@ class LocationProvider(private val context: Context) : LocationSource {
     override suspend fun getLocationName(lat: Double, lon: Double): String {
         // TODO(Exam Task 4): replace this stub with a real android.location.Geocoder
         // lookup (see the class doc comment above).
-        return String.format(Locale.US, "%.3f, %.3f", lat, lon)
+        val fallback = String.format(Locale.US, "%.3f, %.3f", lat, lon)
+        return withContext(Dispatchers.IO) {
+            if (!Geocoder.isPresent()) return@withContext fallback
+            runCatching {
+                val geocoder = Geocoder(context, Locale.getDefault())
+                @Suppress("DEPRECATION")
+                val addresses = geocoder.getFromLocation(lat, lon, 1)
+                val addr = addresses?.firstOrNull()
+                val city = addr?.locality ?: addr?.subAdminArea ?: addr?.adminArea
+                val name = listOfNotNull(city, addr?.countryName)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString(", ")
+                name.ifBlank { fallback }
+            }.getOrDefault(fallback)
+        }
     }
 
     companion object {
